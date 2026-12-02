@@ -331,6 +331,35 @@ func TestReaderManagerRemoveExistingConsumers(t *testing.T) {
 	}
 }
 
+// A failed describe returns before the leave-group steps, which is the path that
+// used to return with the readers and their static memberships still open.
+func TestReaderManagerRemoveExistingConsumersClosesReadersOnError(t *testing.T) {
+	manager, client := unreachableManager(t)
+
+	readers := make([]*kgo.Client, 2)
+	for i := range readers {
+		readerClient, err := kgo.NewClient(kgo.SeedBrokers(unreachableBroker(t)), kgo.RequestRetries(0))
+		require.NoError(t, err)
+		t.Cleanup(readerClient.Close)
+		readers[i] = readerClient
+		manager.readers = append(manager.readers, &kafkaReader{
+			id:       fmt.Sprintf("olake-orders-%d", i),
+			clientID: fmt.Sprintf("olake-orders-client-%d", i),
+			reader:   readerClient,
+		})
+	}
+
+	require.Error(t, manager.RemoveExistingConsumers(unreachableCtx(t), client))
+
+	for i, readerClient := range readers {
+		select {
+		case <-readerClient.Context().Done():
+		default:
+			t.Errorf("reader %d was left open when RemoveExistingConsumers returned an error", i)
+		}
+	}
+}
+
 func TestCustomGroupBalancerBalance(t *testing.T) {
 	testCases := []struct {
 		name string
