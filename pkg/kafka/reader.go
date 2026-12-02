@@ -297,6 +297,15 @@ func (r *ReaderManager) FetchCommittedOffsets(ctx context.Context, topic string)
 
 // RemoveExistingConsumers force removes all existing consumers from the consumer group and closes reader clients.
 func (r *ReaderManager) RemoveExistingConsumers(ctx context.Context, client *kgo.Client) error {
+	// readers are closed on every return path: the leave-group steps below can
+	// fail while the group coordinator is unavailable, and the readers would
+	// otherwise keep their connections and static group memberships open.
+	defer func() {
+		for _, kafkaReader := range r.readers {
+			kafkaReader.reader.Close()
+		}
+	}()
+
 	// coordinator may not be active immediately (due to broker startup or coordinator election); retry describe until ready.
 	cleanupCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -341,13 +350,7 @@ func (r *ReaderManager) RemoveExistingConsumers(ctx context.Context, client *kgo
 		}
 	}
 
-	for _, kafkaReader := range r.readers {
-		// nil when the reader was already released
-		if kafkaReader.reader != nil {
-			kafkaReader.reader.Close()
-		}
-	}
-
+	// Readers are closed by the deferred loop at the top, on every return.
 	return nil
 }
 
