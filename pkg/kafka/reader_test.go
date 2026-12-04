@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -23,36 +25,51 @@ func newIdleClient(t *testing.T) *kgo.Client {
 	return client
 }
 
-func TestRemoveExistingConsumersClosesReadersWhenGroupCannotBeDescribed(t *testing.T) {
-	adminClient := newIdleClient(t)
-	readerClients := []*kgo.Client{newIdleClient(t), newIdleClient(t)}
-
-	manager := NewReaderManager(ReaderConfig{
-		ConsumerGroupID: "olake-test-group",
-		AdminClient:     kadm.NewClient(adminClient),
-	})
-	for i, readerClient := range readerClients {
-		manager.readers = append(manager.readers, &kafkaReader{
-			id:       fmt.Sprintf("reader-%d", i),
-			clientID: fmt.Sprintf("olake-olake-test-group-reader-%d", i),
-			reader:   readerClient,
-		})
-	}
-
-	// A cancelled context fails the group describe, which is one of the paths
-	// that used to return before the readers were closed.
-	ctx, cancel := context.WithCancel(context.Background())
+func TestRemoveExistingConsumersClosesReaders(t *testing.T) {
+	// A cancelled context fails the group describe, which is one of the returns
+	// that used to leave the readers open. The other three (describe error,
+	// failed LeaveGroup request, non-zero LeaveGroup code) need a live broker.
+	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if err := manager.RemoveExistingConsumers(ctx, adminClient); err == nil {
-		t.Fatal("expected RemoveExistingConsumers to fail when the group cannot be described")
+	tests := []struct {
+		name    string
+		readers int
+		wantErr string
+	}{
+		{name: "readers are closed when the group cannot be described", readers: 2, wantErr: "describe groups failed"},
+		{name: "no readers yet", readers: 0, wantErr: "describe groups failed"},
 	}
 
-	for i, readerClient := range readerClients {
-		select {
-		case <-readerClient.Context().Done():
-		default:
-			t.Errorf("reader %d was left open after RemoveExistingConsumers returned an error", i)
-		}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			adminClient := newIdleClient(t)
+			manager := NewReaderManager(ReaderConfig{
+				ConsumerGroupID: "olake-test-group",
+				AdminClient:     kadm.NewClient(adminClient),
+			})
+
+			readerClients := make([]*kgo.Client, tc.readers)
+			for i := range readerClients {
+				readerClients[i] = newIdleClient(t)
+				manager.readers = append(manager.readers, &kafkaReader{
+					id:       fmt.Sprintf("reader-%d", i),
+					clientID: fmt.Sprintf("olake-olake-test-group-reader-%d", i),
+					reader:   readerClients[i],
+				})
+			}
+
+			err := manager.RemoveExistingConsumers(cancelled, adminClient)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+
+			for i, readerClient := range readerClients {
+				select {
+				case <-readerClient.Context().Done():
+				default:
+					t.Errorf("reader %d was left open after RemoveExistingConsumers returned an error", i)
+				}
+			}
+		})
 	}
 }
